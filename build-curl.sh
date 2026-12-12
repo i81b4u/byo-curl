@@ -1,38 +1,24 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Pinned upstream versions. Most are git tags; OpenSSL and curl use the tag
-# naming convention expected by their repositories. Every value can be
-# overridden from the environment when testing a newer dependency.
-OPENSSL_VERSION="${OPENSSL_VERSION:-openssl-4.1.0}"
-NGHTTP2_VERSION="${NGHTTP2_VERSION:-v1.71.0}"
-NGHTTP3_VERSION="${NGHTTP3_VERSION:-v1.19.0}"
-NGTCP2_VERSION="${NGTCP2_VERSION:-v1.26.0}"
-CURL_VERSION="${CURL_VERSION:-curl-8_23_0}"
-ZLIB_VERSION="${ZLIB_VERSION:-v1.3.2}"
-CARES_VERSION="${CARES_VERSION:-v1.34.9}"
-BROTLI_VERSION="${BROTLI_VERSION:-v1.2.1}"
-ZSTD_VERSION="${ZSTD_VERSION:-v1.5.7}"
-LIBUNISTRING_VERSION="${LIBUNISTRING_VERSION:-1.5}"
-LIBIDN2_VERSION="${LIBIDN2_VERSION:-v2.3.8}"
-LIBPSL_VERSION="${LIBPSL_VERSION:-0.23.3}"
-LIBSSH_VERSION="${LIBSSH_VERSION:-libssh-0.12.2}"
-OPENLDAP_VERSION="${OPENLDAP_VERSION:-OPENLDAP_REL_ENG_2_7_2}"
-KRB5_VERSION="${KRB5_VERSION:-krb5-1.22.2-final}"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=versions.env
+source "$ROOT_DIR/versions.env"
 CURL_BUILD_SUFFIX="${CURL_BUILD_SUFFIX:-i81b4u}"
 CURL_RELEASE_DATE="${CURL_RELEASE_DATE:-$(date +%Y-%m-%d)}"
 
-# Sources, build directories, logs, and cache state live below WORK_DIR.
-# The install prefix defaults to WORK_DIR/prefix and can be set independently.
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Everything is built below WORK_DIR. Sources, out-of-tree builds, and the
+# final install prefix stay separate so a failed build can be inspected.
 WORK_DIR="${WORK_DIR:-$ROOT_DIR/curl-build}"
 SRC_DIR="$WORK_DIR/src"
 BUILD_DIR="$WORK_DIR/build"
+PRISTINE_DIR="$SRC_DIR/pristine"
+ARCHIVE_SRC_DIR="$SRC_DIR/releases"
+PATCHED_SRC_DIR="$BUILD_DIR/patched-src"
 PREFIX="${PREFIX:-$WORK_DIR/prefix}"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
-# Reuse completed components when their recorded source, flags, dependencies,
-# and build settings are unchanged. REFRESH_SOURCES opts into a network
-# refresh of existing checkouts.
+# Reuse completed components in native builds. Docker starts with a fresh
+# build directory whenever its compilation layer has to run.
 BUILD_CACHE="${BUILD_CACHE:-1}"
 REFRESH_SOURCES="${REFRESH_SOURCES:-0}"
 # State holds cache keys; logs contain the complete output for each stage.
@@ -40,6 +26,10 @@ STATE_DIR="$WORK_DIR/state"
 LOG_DIR="$WORK_DIR/logs"
 DOWNLOAD_DIR="$WORK_DIR/downloads"
 LIBUNISTRING_URL="${LIBUNISTRING_URL:-https://ftp.gnu.org/gnu/libunistring/libunistring-$LIBUNISTRING_VERSION.tar.gz}"
+GNU_KEYRING_URL="${GNU_KEYRING_URL:-https://ftp.gnu.org/gnu/gnu-keyring.gpg}"
+LIBUNISTRING_SIGNATURE_URL="${LIBUNISTRING_SIGNATURE_URL:-$LIBUNISTRING_URL.sig}"
+LIBIDN2_URL="${LIBIDN2_URL:-https://ftp.gnu.org/gnu/libidn/libidn2-${LIBIDN2_VERSION#v}.tar.gz}"
+LIBIDN2_SIGNATURE_URL="${LIBIDN2_SIGNATURE_URL:-$LIBIDN2_URL.sig}"
 TOTAL_STAGES=17
 stage_number=0
 
@@ -71,15 +61,20 @@ clone_repo() {
   local branch="$2"
   local url="$3"
   local submodules="${4:-no}"
-  local dst="$SRC_DIR/$name"
+  local dst="${5:-$SRC_DIR/$name}"
+  local cached_ref="refs/byo-curl/$branch"
 
   if [[ -d "$dst/.git" ]]; then
     log "Using existing source: $name"
-    if [[ "$REFRESH_SOURCES" == "1" ]] || ! git -C "$dst" rev-parse -q --verify "$branch^{commit}" >/dev/null; then
-      git -C "$dst" fetch --depth 1 origin "$branch"
-      git -C "$dst" checkout -q FETCH_HEAD
+    if [[ "$REFRESH_SOURCES" != "1" ]] && git -C "$dst" rev-parse -q --verify "$cached_ref^{commit}" >/dev/null; then
+      git -C "$dst" checkout -q --detach "$cached_ref"
+    elif [[ "$REFRESH_SOURCES" != "1" ]] && git -C "$dst" rev-parse -q --verify "$branch^{commit}" >/dev/null; then
+      git -C "$dst" checkout -q --detach "$branch"
     else
-      git -C "$dst" checkout -q "$branch"
+      # Remember fetched refs across runs, including tags absent from a
+      # shallow clone and refreshed versions of a branch.
+      git -C "$dst" fetch --depth 1 origin "+$branch:$cached_ref"
+      git -C "$dst" checkout -q --detach "$cached_ref"
     fi
   else
     log "Cloning $name ($branch)"
@@ -89,6 +84,14 @@ clone_repo() {
   if [[ "$submodules" == "yes" ]]; then
     git -C "$dst" submodule update --init --recursive --depth 1
   fi
+}
+
+component_source_dir() {
+  case "$1" in
+    curl|openldap) printf '%s/%s\n' "$PATCHED_SRC_DIR" "$1" ;;
+    libidn2|libunistring) printf '%s/%s\n' "$ARCHIVE_SRC_DIR" "$1" ;;
+    *) printf '%s/%s\n' "$SRC_DIR" "$1" ;;
+  esac
 }
 
 # Git checkouts often lack generated configure scripts. Use the local bootstrap
@@ -131,7 +134,8 @@ cmake_build() {
 autotools_build() {
   local name="$1"
   shift
-  local src="$SRC_DIR/$name"
+  local src
+  src="$(component_source_dir "$name")"
   local bld="$BUILD_DIR/$name"
 
   rm -rf "$bld"
@@ -154,7 +158,7 @@ require_tools() {
   # These are host build tools, not curl runtime dependencies.
   local commands=(
     autoconf automake autoreconf cmake gengetopt git gperf libtoolize make
-    date perl pkg-config sed autopoint yacc awk sha256sum tar python3
+    date gpgv perl pkg-config sed autopoint yacc awk sha256sum tar python3
   )
   for cmd in "${commands[@]}"; do
     need_cmd "$cmd"
@@ -162,7 +166,8 @@ require_tools() {
 }
 
 prepare() {
-  mkdir -p "$SRC_DIR" "$BUILD_DIR" "$PREFIX" "$STATE_DIR" "$LOG_DIR" "$DOWNLOAD_DIR"
+  mkdir -p "$PRISTINE_DIR" "$ARCHIVE_SRC_DIR" "$PATCHED_SRC_DIR" \
+    "$PREFIX" "$STATE_DIR" "$LOG_DIR" "$DOWNLOAD_DIR"
 }
 
 # Run one named build stage in the background so its complete output can be
@@ -229,7 +234,11 @@ component_state() {
 # deliberately invalidates cached components for a conservative rebuild.
 source_identity() {
   local name="$1"
-  local src="$SRC_DIR/$name"
+  local src
+  case "$name" in
+    curl|openldap) src="$PRISTINE_DIR/$name" ;;
+    *) src="$(component_source_dir "$name")" ;;
+  esac
 
   if [[ -d "$src/.git" ]]; then
     git -C "$src" rev-parse HEAD
@@ -250,7 +259,7 @@ component_key() {
     printf '%s\n' "prefix=$PREFIX" "cflags=$CFLAGS" "cxxflags=$CXXFLAGS"
     printf '%s\n' "cppflags=$CPPFLAGS" "ldflags=$LDFLAGS"
     if [[ "$name" == "curl" ]]; then
-      printf '%s\n' "suffix=$CURL_BUILD_SUFFIX" "release_date=$CURL_RELEASE_DATE"
+      printf '%s\n' "curl_build_suffix=$CURL_BUILD_SUFFIX" "curl_release_date=$CURL_RELEASE_DATE"
     fi
     local dependency
     for dependency in "$@"; do
@@ -276,13 +285,13 @@ build_cached() {
     return
   fi
 
+  rm -f -- "$state"
   "$builder"
   printf '%s\n' "$key" > "$state"
 }
 
-# Fetch Git sources and the libunistring release archive. Some Git projects
-# need submodules because their build system or test-disabled library build
-# expects bundled helper files.
+# Fetch release archives with generated configure scripts where bootstrapping
+# would otherwise fetch gnulib. Some Git projects need bundled submodules.
 fetch_sources() {
   clone_repo openssl "$OPENSSL_VERSION" https://github.com/openssl/openssl.git
   clone_repo nghttp2 "$NGHTTP2_VERSION" https://github.com/nghttp2/nghttp2.git
@@ -292,13 +301,19 @@ fetch_sources() {
   clone_repo c-ares "$CARES_VERSION" https://github.com/c-ares/c-ares.git
   clone_repo brotli "$BROTLI_VERSION" https://github.com/google/brotli.git
   clone_repo zstd "$ZSTD_VERSION" https://github.com/facebook/zstd.git
-  fetch_libunistring
-  clone_repo libidn2 "$LIBIDN2_VERSION" https://github.com/libidn/libidn2.git
+  local keyring="$DOWNLOAD_DIR/gnu-keyring.gpg"
+  if [[ ! -f "$keyring" || "$REFRESH_SOURCES" == "1" ]]; then
+    download_file "$GNU_KEYRING_URL" "$keyring"
+  fi
+  fetch_release_archive libunistring "$LIBUNISTRING_VERSION" "$LIBUNISTRING_URL" \
+    "$LIBUNISTRING_SIGNATURE_URL" "$LIBUNISTRING_SHA256" "$keyring"
+  fetch_release_archive libidn2 "${LIBIDN2_VERSION#v}" "$LIBIDN2_URL" \
+    "$LIBIDN2_SIGNATURE_URL" "$LIBIDN2_SHA256" "$keyring"
   clone_repo libpsl "$LIBPSL_VERSION" https://github.com/rockdaboot/libpsl.git yes
   clone_repo libssh "$LIBSSH_VERSION" https://gitlab.com/libssh/libssh-mirror.git
-  clone_repo openldap "$OPENLDAP_VERSION" https://github.com/openldap/openldap.git
+  clone_repo openldap "$OPENLDAP_VERSION" https://github.com/openldap/openldap.git no "$PRISTINE_DIR/openldap"
   clone_repo krb5 "$KRB5_VERSION" https://github.com/krb5/krb5.git
-  clone_repo curl "$CURL_VERSION" https://github.com/curl/curl.git
+  clone_repo curl "$CURL_VERSION" https://github.com/curl/curl.git no "$PRISTINE_DIR/curl"
 }
 
 download_file() {
@@ -314,43 +329,63 @@ download_file() {
   elif command -v wget >/dev/null 2>&1; then
     wget --tries=4 --waitretry=2 --output-document="$temporary" "$url"
   else
-    printf 'Missing downloader: install curl or wget to fetch libunistring.\n' >&2
+    printf 'Missing downloader: install curl or wget to fetch release archives.\n' >&2
     return 1
   fi
   mv "$temporary" "$destination"
 }
 
-# Keep libunistring on its GNU release archive. Its Git checkout needs a second
-# gnulib fetch and has caused timeout or incomplete-checkout failures in this
-# build. The archive contains the generated configure and gnulib files instead.
-fetch_libunistring() {
-  local archive="$DOWNLOAD_DIR/libunistring-$LIBUNISTRING_VERSION.tar.gz"
-  local extracted="$SRC_DIR/libunistring-$LIBUNISTRING_VERSION"
-  local src="$SRC_DIR/libunistring"
+# Verify every archive before extracting, even when the download was cached.
+fetch_release_archive() {
+  local name="$1" version="$2" url="$3" signature_url="$4" expected_sha256="$5" keyring="$6"
+  local archive="$DOWNLOAD_DIR/$name-$version.tar.gz"
+  local signature="$archive.sig"
+  local extracted="$ARCHIVE_SRC_DIR/$name-$version"
+  local src="$ARCHIVE_SRC_DIR/$name"
   local source_id
+  local actual_sha256
+  local candidate="$archive" candidate_sig="$signature"
 
-  if [[ ! -f "$archive" ]] || [[ "$REFRESH_SOURCES" == "1" ]]; then
-    log "Downloading libunistring $LIBUNISTRING_VERSION"
-    download_file "$LIBUNISTRING_URL" "$archive"
+  if [[ ! -f "$archive" || ! -f "$signature" || "$REFRESH_SOURCES" == "1" ]]; then
+    candidate="$archive.pending"
+    candidate_sig="$signature.pending"
+    log "Downloading $name $version and its signature"
+    download_file "$url" "$candidate"
+    download_file "$signature_url" "$candidate_sig"
   else
-    log "Using cached libunistring archive: $archive"
+    log "Using cached $name archive: $archive"
   fi
 
-  source_id="url=$LIBUNISTRING_URL sha256=$(sha256sum "$archive" | awk '{print $1}')"
+  log "Verifying $name $version signature"
+  gpgv --keyring "$keyring" "$candidate_sig" "$candidate"
+
+  actual_sha256="$(sha256sum "$candidate" | awk '{print $1}')"
+  if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+    printf '%s archive SHA-256 mismatch: expected %s, got %s\n' \
+      "$name" "$expected_sha256" "$actual_sha256" >&2
+    return 1
+  fi
+
+  if [[ "$candidate" != "$archive" ]]; then
+    mv -- "$candidate_sig" "$signature"
+    mv -- "$candidate" "$archive"
+  fi
+
+  source_id="sha256=$actual_sha256"
   if [[ ! -f "$src/.source-archive" ]] || [[ "$(<"$src/.source-archive")" != "$source_id" ]]; then
-    log "Extracting libunistring $LIBUNISTRING_VERSION"
+    log "Extracting $name $version"
     rm -rf "$src" "$extracted"
-    tar -xzf "$archive" -C "$SRC_DIR"
+    tar -xzf "$archive" -C "$ARCHIVE_SRC_DIR"
     mv "$extracted" "$src"
     printf '%s\n' "$source_id" > "$src/.source-archive"
   fi
 }
 
 # Older OpenLDAP overrides (including 2.6.13) dereference ASN1_STRING
-# internals. The pinned 2.7.2 already uses accessors and needs no patch.
+# internals. The pinned 2.7 release already uses accessors.
 # CN checks only compare/index/log the bytes, so use the const accessor.
 patch_openldap() {
-  local file="$SRC_DIR/openldap/libraries/libldap/tls_o.c"
+  local file="$PATCHED_SRC_DIR/openldap/libraries/libldap/tls_o.c"
 
   if ! grep -Eq 'cn->(length|data)|ASN1_STRING_data\( cn \)' "$file"; then
     return
@@ -369,7 +404,7 @@ patch_openldap() {
 # Git source headers may carry a -DEV suffix and "[unreleased]" timestamp.
 # Stamp the local build using the header's numeric version and custom metadata.
 patch_curl_version() {
-  local header="$SRC_DIR/curl/include/curl/curlver.h"
+  local header="$PATCHED_SRC_DIR/curl/include/curl/curlver.h"
   local major minor patch base_version stamped_version
 
   major="$(sed -n 's/^#define LIBCURL_VERSION_MAJOR \([0-9][0-9]*\)$/\1/p' "$header")"
@@ -399,8 +434,46 @@ patch_curl_version() {
 }
 
 apply_source_patches() {
+  # Export the selected revisions so patches and generated configure files
+  # never carry over to another tag. Legacy checkouts are left in place.
+  local name
+  for name in curl openldap; do
+    rm -rf "$PATCHED_SRC_DIR/$name"
+    mkdir -p "$PATCHED_SRC_DIR/$name"
+    git -C "$PRISTINE_DIR/$name" archive HEAD | tar -xf - -C "$PATCHED_SRC_DIR/$name"
+  done
   patch_openldap
   patch_curl_version
+}
+
+write_build_manifest() {
+  local manifest="$PREFIX/share/byo-curl/build-manifest"
+  local temporary source
+
+  mkdir -p "$(dirname "$manifest")"
+  # Publish metadata only after the completed build has passed its version
+  # command. A reader never sees a partially written manifest.
+  temporary="$(mktemp "${manifest}.XXXXXX")"
+  {
+    printf '%s\n' "CURL_BUILD_SUFFIX=$CURL_BUILD_SUFFIX"
+    printf '%s\n' "CURL_RELEASE_DATE=$CURL_RELEASE_DATE"
+    printf '%s\n' "LIBUNISTRING_SHA256=$LIBUNISTRING_SHA256"
+    printf '%s\n' "LIBIDN2_SHA256=$LIBIDN2_SHA256"
+    local name variable version_variable
+    for name in openssl nghttp2 nghttp3 ngtcp2 curl zlib c-ares brotli zstd libunistring libidn2 libpsl libssh openldap krb5; do
+      variable="${name^^}"
+      variable="${variable//-/_}"
+      case "$name" in
+        c-ares) variable=CARES ;;
+      esac
+      version_variable="${variable}_VERSION"
+      source="$(source_identity "$name")"
+      printf '%s\n' "$version_variable=${!version_variable}"
+      printf '%s\n' "${variable}_SOURCE=$source"
+    done
+  } > "$temporary"
+  chmod 0644 "$temporary"
+  mv -f -- "$temporary" "$manifest"
 }
 
 build_openssl() {
@@ -468,7 +541,7 @@ build_zstd() {
 # the Texinfo documentation.
 build_libunistring() {
   log "Building libunistring $LIBUNISTRING_VERSION"
-  local src="$SRC_DIR/libunistring"
+  local src="$ARCHIVE_SRC_DIR/libunistring"
   local bld="$BUILD_DIR/libunistring"
 
   rm -rf "$bld"
@@ -589,7 +662,7 @@ build_krb5() {
 
 build_openldap() {
   log "Building OpenLDAP $OPENLDAP_VERSION"
-  local src="$SRC_DIR/openldap"
+  local src="$PATCHED_SRC_DIR/openldap"
   local bld="$BUILD_DIR/openldap"
 
   # curl only needs LDAP client libraries, not the slapd server, backends, or
@@ -650,6 +723,9 @@ main() {
 
   # Apply source edits that are specific to this pinned dependency set.
   run_stage "Patching sources" apply_source_patches
+  # A build that fails while updating the prefix must not leave the previous
+  # successful build's metadata attached to a partially updated installation.
+  rm -f -- "$PREFIX/share/byo-curl/build-manifest"
 
   # Build dependency order matters: ngtcp2 needs OpenSSL/nghttp3, libidn2 needs
   # libunistring, libssh uses OpenSSL/krb5/zlib, and curl consumes
@@ -670,9 +746,9 @@ main() {
   run_stage "Building OpenLDAP" build_cached openldap "$PREFIX/lib/libldap.so" build_openldap openssl
   run_stage "Building curl" build_cached curl "$PREFIX/bin/curl" build_curl \
     openssl zlib c-ares brotli zstd libidn2 libpsl nghttp2 nghttp3 ngtcp2 krb5 libssh openldap
-
-  printf '\nBuild complete.\n'
   "$PREFIX/bin/curl" --version
+  write_build_manifest
+  printf '\nBuild complete.\n'
   printf '\nBuilt curl: %s/bin/curl\n' "$PREFIX"
 }
 

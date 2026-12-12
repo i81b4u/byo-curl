@@ -10,16 +10,12 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # without command-line path overrides.
 if [ -x "$ROOT_DIR/curl-build/prefix/bin/curl" ]; then
   DEFAULT_PREFIX="$ROOT_DIR/curl-build/prefix"
-  DEFAULT_BUILD_CONFIG="$ROOT_DIR/build-curl.sh"
 elif [ -x "$(dirname "$ROOT_DIR")/bin/curl" ]; then
   DEFAULT_PREFIX="$(dirname "$ROOT_DIR")"
-  DEFAULT_BUILD_CONFIG="$DEFAULT_PREFIX/share/byo-curl/build-curl.sh"
 elif [ -x /opt/byo-curl/bin/curl ]; then
   DEFAULT_PREFIX="/opt/byo-curl"
-  DEFAULT_BUILD_CONFIG="$DEFAULT_PREFIX/share/byo-curl/build-curl.sh"
 else
   DEFAULT_PREFIX="$ROOT_DIR/curl-build/prefix"
-  DEFAULT_BUILD_CONFIG="$ROOT_DIR/build-curl.sh"
 fi
 
 # The suite can test either the default local build prefix or explicit paths
@@ -27,9 +23,10 @@ fi
 CURL_BIN="${CURL_BIN:-}"
 CURL_CONFIG="${CURL_CONFIG:-}"
 PREFIX_DIR="${PREFIX_DIR:-}"
-BUILD_CONFIG="${BUILD_CONFIG:-$DEFAULT_BUILD_CONFIG}"
 TIMEOUT="${TIMEOUT:-20}"
 SKIP_NETWORK="${SKIP_NETWORK:-0}"
+RUN_PUBLIC_TESTS="${RUN_PUBLIC_TESTS:-0}"
+SKIP_FIXTURES="${SKIP_FIXTURES:-0}"
 SKIP_LDAP="${SKIP_LDAP:-0}"
 CHECK_PINNED_VERSIONS="${CHECK_PINNED_VERSIONS:-1}"
 # Maximum number of independent network-check groups in flight. Set to 1 for
@@ -70,7 +67,6 @@ trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
-TEST_TMPDIR="$tmpdir"
 
 # Keep output readable in terminals while leaving logs plain in non-TTY runs.
 green=
@@ -90,21 +86,23 @@ Usage:
   ./test-curl.sh [--local] [--curl-bin PATH] [--curl-config PATH] [--prefix PATH]
 
 Options:
-  --local             Use local execution (the default, including in Docker).
+  --local             Test the local build prefix. This is the default.
   --curl-bin PATH     Local curl binary to test.
   --curl-config PATH  Local curl-config binary to test.
-  --prefix PATH       Prefix for linkage/manifest checks; does not set binaries.
+  --prefix PATH       Install prefix for binaries, linkage, and build metadata.
   --help              Show this help text.
 
 Useful environment variables:
-  SKIP_NETWORK=1      Run only local metadata/linkage checks.
+  SKIP_NETWORK=1      Run only metadata/linkage checks.
+  RUN_PUBLIC_TESTS=1  Also exercise external protocol endpoints.
+  SKIP_FIXTURES=1     Skip the loopback HTTPS fixture.
   SKIP_LDAP=1         Skip the public LDAPS query.
-  TIMEOUT=20          Per-request timeout; WebSocket checks always use 5 seconds.
+  TIMEOUT=20          Per-request timeout. WebSocket always uses 5 seconds.
   NETWORK_JOBS=4      Maximum concurrent network-check groups.
+  BUILD_MANIFEST=PATH Resolved versions. Defaults to PREFIX/share/byo-curl/build-manifest.
+  BUILD_CONFIG=PATH   Build script from a legacy build without a manifest.
   CHECK_PINNED_VERSIONS=0
-                      Skip curl/libcurl and dependency version comparisons.
-  BUILD_MANIFEST=PATH Resolved versions; defaults to PREFIX/share/byo-curl/build-manifest.
-  BUILD_CONFIG=PATH   Build-script defaults used when no manifest is available.
+                      Skip version comparisons. Other checks still run.
   CARES_DNS_SERVER=1.1.1.1
                       DNS server used by the c-ares runtime check.
 EOF
@@ -151,10 +149,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-CURL_BIN="${CURL_BIN:-$DEFAULT_PREFIX/bin/curl}"
-CURL_CONFIG="${CURL_CONFIG:-$DEFAULT_PREFIX/bin/curl-config}"
 PREFIX_DIR="${PREFIX_DIR:-$DEFAULT_PREFIX}"
+CURL_BIN="${CURL_BIN:-$PREFIX_DIR/bin/curl}"
+CURL_CONFIG="${CURL_CONFIG:-$PREFIX_DIR/bin/curl-config}"
 BUILD_MANIFEST="${BUILD_MANIFEST:-$PREFIX_DIR/share/byo-curl/build-manifest}"
+BUILD_CONFIG="${BUILD_CONFIG:-$PREFIX_DIR/share/byo-curl/build-curl.sh}"
 
 pass() {
   if [ "${IN_PARALLEL:-0}" = 1 ]; then
@@ -249,7 +248,7 @@ curl_status_version() {
 }
 
 run_curl() {
-  "$CURL_BIN" "$@"
+  "$CURL_BIN" -q "$@"
 }
 
 run_in_target() {
@@ -326,7 +325,8 @@ run_optional_url_check() {
 }
 
 run_header_check() {
-  # Inspect negotiation headers and discard the downloaded response body.
+  # Header-based checks are used for content negotiation so the body does not
+  # need to be downloaded or parsed.
   rhc_name="$1"
   rhc_needle="$2"
   shift 2
@@ -373,25 +373,32 @@ run_parallel_check() {
   # strict upper bound without losing the output needed for the final summary.
   if [ "$parallel_count" -ge "$NETWORK_JOBS" ]; then
     collect_parallel_checks
-    parallel_pids=
-    parallel_logs=
+    parallel_workers=
     parallel_count=0
   fi
   # Child output is collected from a file, so keep it free of terminal escape
   # sequences. The collector uses the PASS/FAIL/SKIP prefix to update totals.
   (IN_PARALLEL=1 "$@") >"$tmpdir/$rpc_name.log" 2>&1 &
-  parallel_pids="$parallel_pids $!"
-  parallel_logs="$parallel_logs $tmpdir/$rpc_name.log"
+  parallel_workers="$parallel_workers $!:$rpc_name"
   parallel_count=$((parallel_count + 1))
 }
 
 collect_parallel_checks() {
   # Functions run in background subshells, so their counter updates do not
   # reach this shell. Rebuild those totals from their plain-text result logs.
-  for cpc_pid in $parallel_pids; do
-    wait "$cpc_pid" || :
-  done
-  for cpc_log in $parallel_logs; do
+  for cpc_worker in $parallel_workers; do
+    cpc_name=${cpc_worker#*:}
+    if wait "${cpc_worker%%:*}"; then
+      :
+    else
+      cpc_status=$?
+      fail "network group $cpc_name exited unexpectedly" "exit status: $cpc_status"
+    fi
+    cpc_log="$tmpdir/$cpc_name.log"
+    if [ ! -r "$cpc_log" ]; then
+      fail "network group $cpc_name log" "missing log: $cpc_log"
+      continue
+    fi
     while IFS= read -r cpc_line || [ -n "$cpc_line" ]; do
       case "$cpc_line" in
         PASS\ *)
@@ -412,10 +419,89 @@ collect_parallel_checks() {
   done
 }
 
+write_fixture_response() {
+  fixture_response="$1"
+  fixture_payload="$2"
+  shift 2
+  fixture_length="$(wc -c <"$fixture_payload")"
+  {
+    printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %s\r\n' "$fixture_length"
+    printf '%s\r\n' "$@"
+    printf '\r\n'
+    cat "$fixture_payload"
+  } >"$fixture_response"
+}
+
+serve_fixture_responses() {
+  fixture_bin="$(cd "$PREFIX_DIR/bin" && pwd)"
+  cd "$fixture_dir"
+  mkdir responses
+  printf '%s\n' 'byo-curl compression fixture' >body
+  gzip -c <body >gzip-body
+  "$fixture_bin/brotli" -c <body >br-body
+  write_fixture_response responses/gzip gzip-body 'Content-Encoding: gzip'
+  write_fixture_response responses/br br-body 'Content-Encoding: br'
+  write_fixture_response responses/cache body \
+    'Strict-Transport-Security: max-age=120' 'Alt-Svc: h3=":443"; ma=120'
+
+  "$fixture_bin/openssl" req -config /dev/null -x509 -newkey rsa:2048 \
+    -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+    -keyout key.pem -out cert.pem
+  # Serve complete HTTP responses over TLS from a directory containing only
+  # the fixture responses. OpenSSL reports the loopback port it allocated.
+  cd responses
+  exec "$fixture_bin/openssl" s_server -accept 127.0.0.1:0 \
+    -cert ../cert.pem -key ../key.pem -HTTP -http_server_binmode </dev/null
+}
+
+fixture_checks() {
+  fixture_dir="$tmpdir/https"
+  mkdir "$fixture_dir" || return 1
+  (set -e; serve_fixture_responses) >"$fixture_dir/server.log" 2>&1 &
+  fixture_pid=$!
+  # This group runs in its own shell. Shut down the fixture before it exits.
+  trap 'kill "$fixture_pid" 2>/dev/null; wait "$fixture_pid" 2>/dev/null || :' EXIT
+  trap 'exit 1' HUP INT TERM
+  fixture_port=
+  fixture_attempt=0
+  while kill -0 "$fixture_pid" 2>/dev/null && [ "$fixture_attempt" -lt 50 ]; do
+    fixture_port="$(sed -n 's/^ACCEPT 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$fixture_dir/server.log")"
+    [ -n "$fixture_port" ] && break
+    sleep 0.1
+    fixture_attempt=$((fixture_attempt + 1))
+  done
+  if [ -z "$fixture_port" ]; then
+    fail "loopback HTTPS fixture startup" "$(cat "$fixture_dir/server.log")"
+    return
+  fi
+
+  fixture_url="https://localhost:$fixture_port"
+  set -- --http1.1 --noproxy '*' --resolve "localhost:$fixture_port:127.0.0.1" \
+    --cacert "$fixture_dir/cert.pem" --fail
+  for fixture_encoding in gzip br; do
+    if fixture_body="$(curl_capture "$@" --compressed --header "Accept-Encoding: $fixture_encoding" \
+      --trace-ascii "$fixture_dir/trace" --dump-header "$fixture_dir/headers" \
+      "$fixture_url/$fixture_encoding" 2>&1)" &&
+      [ "$(trace_accept_encoding <"$fixture_dir/trace")" = "$fixture_encoding" ] &&
+      [ "$fixture_body" = "byo-curl compression fixture" ] &&
+      tr -d '\r' <"$fixture_dir/headers" | grep -iqx "content-encoding: $fixture_encoding"; then
+      pass "loopback $fixture_encoding negotiation and decoding"
+    else
+      fail "loopback $fixture_encoding negotiation and decoding" "$fixture_body"
+    fi
+  done
+  if fixture_trace="$(curl_capture "$@" --trace-ascii - --compressed --output /dev/null "$fixture_url/cache" 2>&1)"; then
+    check_encoding_tokens loopback "$(printf '%s\n' "$fixture_trace" | trace_accept_encoding)"
+  else
+    fail "loopback Accept-Encoding request" "$fixture_trace"
+  fi
+  network_cache_checks loopback "$fixture_url/cache" "$@"
+}
+
 network_http_checks() {
   check_status_version "HTTPS over HTTP/1.1" '1.1' --http1.1 "$HTTP1_URL"
   check_status_version "HTTPS over HTTP/2" '2' --http2 "$HTTP2_URL"
-  check_status_version "HTTPS over HTTP/3" '3' --http3 --tlsv1.3 "$HTTP3_URL"
+  check_status_version "HTTPS over HTTP/3" '3' --http3-only --tlsv1.3 "$HTTP3_URL"
   check_status_version "c-ares DNS server override" '1.1' \
     --http1.1 --dns-servers "$CARES_DNS_SERVER" "$CARES_DNS_URL"
 }
@@ -425,30 +511,32 @@ network_compression_checks() {
     --compressed --header 'Accept-Encoding: gzip' "$COMPRESSION_URL"
   run_header_check "Brotli negotiation" '^content-encoding: br' \
     --compressed --header 'Accept-Encoding: br' "$COMPRESSION_URL"
-  zstd_trace="$(curl_capture --trace-ascii - --compressed --output /dev/null "$COMPRESSION_URL" 2>&1)"
+  zstd_trace="$(curl_capture --http1.1 --trace-ascii - --compressed --output /dev/null "$COMPRESSION_URL" 2>&1)"
   zstd_rc=$?
   if [ "$zstd_rc" -ne 0 ]; then
     fail "zstd Accept-Encoding request" "$zstd_trace"
     return
   fi
-  zstd_tokens="$(printf '%s\n' "$zstd_trace" \
-    | sed -n 's/.*Accept-Encoding:[[:space:]]*//p' \
-    | head -n 1 \
-    | tr ',' '\n' \
+  check_encoding_tokens public "$(printf '%s\n' "$zstd_trace" | trace_accept_encoding)"
+}
+
+trace_accept_encoding() {
+  sed -n 's/.*Accept-Encoding:[[:space:]]*//p' | head -n 1
+}
+
+check_encoding_tokens() {
+  encoding_scope="$1"
+  encoding_tokens="$(printf '%s\n' "$2" | tr ',' '\n' \
     | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-  if [ -z "$zstd_tokens" ]; then
-    fail "zstd Accept-Encoding header" "header not present in curl trace"
-    return
-  fi
-  for zstd_token in deflate gzip br zstd; do
-    assert_exact_entry "zstd Accept-Encoding includes $zstd_token" "$zstd_tokens" "$zstd_token"
+  for encoding_token in deflate gzip br zstd; do
+    assert_exact_entry "$encoding_scope Accept-Encoding includes $encoding_token" "$encoding_tokens" "$encoding_token"
   done
 }
 
 network_ech_check() {
   # Test the handshake, independently of the endpoint's HTTP status/body.
   # Discard the body so it cannot supply a false success marker. These
-  # diagnostics are emitted by this custom curl's OpenSSL backend.
+  # diagnostics are emitted by the OpenSSL backend built into this image.
   ech_output="$(curl_capture --verbose --output /dev/null --tlsv1.3 --ech hard --doh-url "$DOH_URL" "$ECH_URL" 2>&1)"
   ech_rc=$?
   if [ "$ech_rc" -eq 0 ]; then
@@ -460,18 +548,22 @@ network_ech_check() {
 }
 
 network_cache_checks() {
-  hsts_file="$TEST_TMPDIR/hsts.txt"
-  if curl_capture --hsts "$hsts_file" --output /dev/null "$HTTP2_URL" >/dev/null 2>&1 && grep -Eq '^[[:space:]]*[^#[:space:]]' "$hsts_file"; then
-    pass "HSTS cache file populated"
+  cache_scope="$1"
+  cache_url="$2"
+  shift 2
+  hsts_file="$tmpdir/$cache_scope-hsts.txt"
+  if curl_capture "$@" --hsts "$hsts_file" --output /dev/null "$cache_url" >/dev/null 2>&1 && grep -Eq '^[[:space:]]*[^#[:space:]]' "$hsts_file"; then
+    pass "$cache_scope HSTS cache file populated"
   else
-    fail "HSTS cache file populated" "no HSTS data written to $hsts_file"
+    fail "$cache_scope HSTS cache file populated" "no HSTS data written to $hsts_file"
   fi
 
-  alt_svc_file="$TEST_TMPDIR/alt-svc.txt"
-  if curl_capture --alt-svc "$alt_svc_file" --output /dev/null "$HTTP2_URL" >/dev/null 2>&1 && grep -q 'h3' "$alt_svc_file"; then
-    pass "Alt-Svc cache records HTTP/3"
+  alt_svc_file="$tmpdir/$cache_scope-alt-svc.txt"
+  if curl_capture "$@" --alt-svc "$alt_svc_file" --output /dev/null "$cache_url" >/dev/null 2>&1 &&
+    awk '$1 !~ /^#/ && $4 == "h3" { found = 1 } END { exit !found }' "$alt_svc_file"; then
+    pass "$cache_scope Alt-Svc cache records HTTP/3"
   else
-    fail "Alt-Svc cache records HTTP/3" "no h3 entry written to $alt_svc_file"
+    fail "$cache_scope Alt-Svc cache records HTTP/3" "no h3 entry written to $alt_svc_file"
   fi
 }
 
@@ -487,40 +579,55 @@ network_optional_checks() {
   run_ws_check "WS_TEST" "$WS_TEST_URL"
 }
 
-skip_network_checks() {
-  # Keep local-only output aligned with the full suite: every assertion that
-  # would make a public request gets its own explicit skipped result.
-  for skip_name in \
+skip_checks() {
+  skip_reason="$1"
+  shift
+  for skip_name do
+    skip "$skip_name" "$skip_reason"
+  done
+}
+
+skip_fixture_checks() {
+  skip_checks "$1" \
+    "loopback gzip negotiation and decoding" \
+    "loopback br negotiation and decoding" \
+    "loopback Accept-Encoding includes deflate" \
+    "loopback Accept-Encoding includes gzip" \
+    "loopback Accept-Encoding includes br" \
+    "loopback Accept-Encoding includes zstd" \
+    "loopback HSTS cache file populated" \
+    "loopback Alt-Svc cache records HTTP/3"
+}
+
+skip_public_checks() {
+  skip_checks "$1" \
     "HTTPS over HTTP/1.1" \
     "HTTPS over HTTP/2" \
     "HTTPS over HTTP/3" \
     "c-ares DNS server override" \
     "gzip negotiation" \
     "Brotli negotiation" \
-    "zstd Accept-Encoding includes deflate" \
-    "zstd Accept-Encoding includes gzip" \
-    "zstd Accept-Encoding includes br" \
-    "zstd Accept-Encoding includes zstd" \
+    "public Accept-Encoding includes deflate" \
+    "public Accept-Encoding includes gzip" \
+    "public Accept-Encoding includes br" \
+    "public Accept-Encoding includes zstd" \
     "ECH encrypts SNI" \
     "ECH endpoint used TLS 1.3" \
-    "HSTS cache file populated" \
-    "Alt-Svc cache records HTTP/3" \
+    "public HSTS cache file populated" \
+    "public Alt-Svc cache records HTTP/3" \
     "LDAPS query" \
     "FTP_TEST" \
     "SFTP_TEST" \
     "SCP_TEST" \
-    "WS_TEST"; do
-    skip "$skip_name"
-  done
+    "WS_TEST"
 }
 
 manifest_value() {
   manifest_name="$1"
   if [ -r "$BUILD_MANIFEST" ]; then
     sed -n 's/^'"$manifest_name"'=//p' "$BUILD_MANIFEST" | head -n 1
-  elif [ -r "$BUILD_CONFIG" ]; then
-    # This repository's build does not yet emit a manifest. Retain its
-    # default-version checks, including curl's version and build suffix.
+  else
+    # Older builds can use their original defaults through BUILD_CONFIG.
     sed -n 's/^'"$manifest_name"'="${'"$manifest_name"':-\([^}]*\)}".*/\1/p' "$BUILD_CONFIG"
   fi
 }
@@ -540,10 +647,9 @@ openldap_version() {
 }
 
 check_pinned_versions() {
-  # Prefer resolved build versions when available; otherwise use this
-  # repository's build-script defaults.
+  # Use the completed build's resolved values, including environment overrides.
   if [ ! -r "$BUILD_MANIFEST" ] && [ ! -r "$BUILD_CONFIG" ]; then
-    fail "build version metadata exists" "missing manifest: $BUILD_MANIFEST and build config: $BUILD_CONFIG"
+    fail "build version metadata exists" "missing manifest: $BUILD_MANIFEST"
     return
   fi
 
@@ -585,7 +691,9 @@ check_pinned_versions() {
   # cannot pass merely because it starts with the expected version.
   cpv_curl_expected="$cpv_curl-$cpv_curl_suffix"
   cpv_curl_actual="$(printf '%s\n' "$version_output" | awk 'NR == 1 && $1 == "curl" { print $2 }')"
-  cpv_version_tokens="$(printf '%s\n' "$version_output" | head -n 1 | tr ' ' '\n')"
+  # libssh appends build capabilities such as /openssl/zlib after its version.
+  cpv_version_tokens="$(printf '%s\n' "$version_output" | head -n 1 | tr ' ' '\n' \
+    | sed 's|^\(libssh/[^/]*\)/.*|\1|')"
   assert_exact_entry "curl version matches $cpv_curl_expected" "$cpv_curl_actual" "$cpv_curl_expected"
   assert_exact_entry "libcurl version matches $cpv_curl_expected" "$cpv_version_tokens" "libcurl/$cpv_curl_expected"
 
@@ -602,12 +710,16 @@ check_pinned_versions() {
     "ngtcp2/$cpv_ngtcp2" \
     "nghttp3/$cpv_nghttp3" \
     "OpenLDAP/$cpv_openldap"; do
-    assert_contains "version reports $needle" "$version_output" "$needle"
+    assert_exact_entry "version reports $needle" "$cpv_version_tokens" "$needle"
   done
 
   if [ -x "$PREFIX_DIR/bin/krb5-config" ]; then
-    cpv_krb5_output="$(run_in_target "$PREFIX_DIR/bin/krb5-config" --version 2>&1)"
-    assert_contains "krb5-config reports $cpv_krb5" "$cpv_krb5_output" "$cpv_krb5"
+    if cpv_krb5_output="$(run_in_target "$PREFIX_DIR/bin/krb5-config" --version 2>&1)"; then
+      cpv_krb5_tokens="$(printf '%s\n' "$cpv_krb5_output" | tr ' ' '\n')"
+      assert_exact_entry "krb5-config reports $cpv_krb5" "$cpv_krb5_tokens" "$cpv_krb5"
+    else
+      fail "krb5-config --version" "$cpv_krb5_output"
+    fi
   else
     fail "krb5-config exists" "missing executable: $PREFIX_DIR/bin/krb5-config"
   fi
@@ -623,7 +735,9 @@ if [ ! -x "$CURL_BIN" ]; then
   exit 1
 fi
 
-version_output="$(run_curl --version 2>&1)"
+if ! version_output="$(run_curl --version 2>&1)"; then
+  fail "curl --version" "$version_output"
+fi
 config_features="$(run_in_target "$CURL_CONFIG" --features 2>&1)"
 config_features_rc=$?
 if [ "$config_features_rc" -ne 0 ]; then
@@ -664,40 +778,44 @@ for protocol in http https ldap ldaps scp sftp ws wss; do
 done
 
 if target_has_command ldd; then
-  # Linkage checks make sure runtime resolution points at the selected prefix
-  # instead of compatible libraries accidentally found on the host system.
-  ldd_output="$(run_in_target ldd "$CURL_BIN" 2>&1)"
-  assert_contains "ldd uses prefix libcurl" "$ldd_output" "$PREFIX_DIR/lib/libcurl.so"
-  assert_contains "ldd uses prefix ngtcp2" "$ldd_output" "$PREFIX_DIR/lib/libngtcp2.so"
-  assert_contains "ldd uses prefix nghttp3" "$ldd_output" "$PREFIX_DIR/lib/libnghttp3.so"
-  assert_contains "ldd uses prefix libssh" "$ldd_output" "$PREFIX_DIR/lib/libssh.so"
-  assert_contains "ldd uses prefix c-ares" "$ldd_output" "$PREFIX_DIR/lib/libcares.so"
-  assert_contains "ldd uses prefix GSS-API" "$ldd_output" "$PREFIX_DIR/lib/libgssapi_krb5.so"
-  assert_contains "ldd uses prefix krb5" "$ldd_output" "$PREFIX_DIR/lib/libkrb5.so"
-  assert_not_contains "ldd does not use libssh2" "$ldd_output" 'libssh2'
+  # Check the resolved paths, including OpenSSL in the prefix's lib64 directory.
+  if ldd_output="$(run_in_target ldd "$CURL_BIN" 2>&1)"; then
+    assert_not_contains "ldd resolves all libraries" "$ldd_output" 'not found'
+    for library in libcurl libssl libcrypto libnghttp2 libngtcp2 libnghttp3 \
+      libssh libcares libgssapi_krb5 libkrb5; do
+      if contains "$ldd_output" "=> $PREFIX_DIR/lib/$library.so" ||
+         contains "$ldd_output" "=> $PREFIX_DIR/lib64/$library.so"; then
+        pass "ldd uses prefix $library"
+      else
+        fail "ldd uses prefix $library" "expected $library.so under $PREFIX_DIR/lib or $PREFIX_DIR/lib64"
+      fi
+    done
+    assert_not_contains "ldd does not use libssh2" "$ldd_output" 'libssh2'
+  else
+    fail "ldd examines curl" "$ldd_output"
+  fi
 else
   skip "ldd checks" "ldd is not available in target"
 fi
 
 if target_has_command readelf; then
-  # RUNPATH is what lets the built curl run from its prefix without requiring a
-  # user to export LD_LIBRARY_PATH manually.  The Docker image relocates the
-  # prefix from the host build directory to /opt/byo-curl, so it supplies that
-  # directory through LD_LIBRARY_PATH instead.
+  # RUNPATH lets the installed curl find the libraries built into its prefix.
   readelf_output="$(run_in_target readelf -d "$CURL_BIN" 2>&1)"
-  if contains "$readelf_output" "$PREFIX_DIR/lib"; then
+  runpath="$(printf '%s\n' "$readelf_output" | sed -n 's/.*(RUNPATH).*\[\([^]]*\)\].*/\1/p')"
+  if contains ":$runpath:" ":$PREFIX_DIR/lib:" || contains ":$runpath:" ":$PREFIX_DIR/lib64:"; then
     pass "curl has prefix RUNPATH"
-  elif contains ":${LD_LIBRARY_PATH:-}:" ":$PREFIX_DIR/lib:"; then
-    pass "curl loads prefix libraries via LD_LIBRARY_PATH"
+  elif [ -r "$BUILD_CONFIG" ] && contains ":${LD_LIBRARY_PATH:-}:" ":$PREFIX_DIR/lib:"; then
+    pass "legacy curl loads prefix libraries via LD_LIBRARY_PATH"
   else
-    fail "curl has prefix RUNPATH" "expected RUNPATH or LD_LIBRARY_PATH to contain: $PREFIX_DIR/lib"
+    fail "curl has prefix RUNPATH" "expected RUNPATH to contain: $PREFIX_DIR/lib"
   fi
 else
   skip "RUNPATH check" "readelf is not available in target"
 fi
 
 if [ "$SKIP_NETWORK" = "1" ]; then
-  skip_network_checks
+  skip_fixture_checks "SKIP_NETWORK=1"
+  skip_public_checks "SKIP_NETWORK=1"
 else
   # Network checks exercise protocol behavior that cannot be proven from
   # --version output alone.
@@ -715,16 +833,22 @@ else
     printf 'NETWORK_JOBS must be a positive integer: %s\n' "$NETWORK_JOBS" >&2
     exit 2
   fi
-  parallel_pids=
-  parallel_logs=
+  parallel_workers=
   parallel_count=0
-  # Independent groups retain their detailed assertions. NETWORK_JOBS limits
-  # concurrency, with up to four groups running at once by default.
-  run_parallel_check http network_http_checks
-  run_parallel_check compression network_compression_checks
-  run_parallel_check ech network_ech_check
-  run_parallel_check cache network_cache_checks
-  run_parallel_check optional network_optional_checks
+  if [ "$SKIP_FIXTURES" = "1" ]; then
+    skip_fixture_checks "SKIP_FIXTURES=1"
+  else
+    run_parallel_check loopback fixture_checks
+  fi
+  if [ "$RUN_PUBLIC_TESTS" = "1" ]; then
+    run_parallel_check http network_http_checks
+    run_parallel_check compression network_compression_checks
+    run_parallel_check ech network_ech_check
+    run_parallel_check cache network_cache_checks public "$HTTP2_URL"
+    run_parallel_check optional network_optional_checks
+  else
+    skip_public_checks "RUN_PUBLIC_TESTS=0"
+  fi
   collect_parallel_checks
 fi
 

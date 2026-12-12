@@ -1,34 +1,72 @@
-FROM ubuntu:26.04
+# syntax=docker/dockerfile:1
+FROM ubuntu:26.04 AS base
 
-# Refresh base packages to pick up available updates before installing runtime
-# tools, CA certificates, and the host-built Kerberos library dependency.
+# Use the same updated Ubuntu base for compilation and runtime.
 RUN apt-get update \
-  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-  # Host-built MIT Kerberos may link libkrb5support against libkeyutils.
-  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bash binutils ca-certificates libkeyutils1 \
-  # Remove Pebble and its data if present in the base image; this curl runtime
-  # does not use them.
-  && rm -f /usr/bin/pebble \
-  && rm -rf /var/lib/pebble \
-  && rm -rf /var/lib/apt/lists/*
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
 
-# build-curl.sh installs curl and every custom dependency here on the host.
-COPY curl-build/prefix/ /opt/byo-curl/
-# Keep the installed smoke test self-contained.  build-curl.sh is copied only
-# as fallback version metadata when no build manifest is present; it is not run.
-COPY test-curl.sh /opt/byo-curl/bin/test-curl.sh
-COPY build-curl.sh /opt/byo-curl/share/byo-curl/build-curl.sh
-RUN chmod 0755 /opt/byo-curl/bin/test-curl.sh
+FROM base AS build
+ARG BUILD_JOBS=2
 
-# Prefer the custom curl and libraries. OPENSSL_MODULES is important because
-# OpenSSL was built under the host prefix, then copied into /opt/byo-curl.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       autoconf automake autopoint bison build-essential ca-certificates cmake \
+       curl flex gengetopt gettext git gpgv gperf groff-base libtool perl \
+       pkg-config python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY build-curl.sh versions.env /build/
+ARG OPENSSL_VERSION
+ARG NGHTTP2_VERSION
+ARG NGHTTP3_VERSION
+ARG NGTCP2_VERSION
+ARG CURL_VERSION
+ARG ZLIB_VERSION
+ARG CARES_VERSION
+ARG BROTLI_VERSION
+ARG ZSTD_VERSION
+ARG LIBUNISTRING_VERSION
+ARG LIBUNISTRING_SHA256
+ARG LIBIDN2_VERSION
+ARG LIBIDN2_SHA256
+ARG LIBPSL_VERSION
+ARG LIBSSH_VERSION
+ARG OPENLDAP_VERSION
+ARG KRB5_VERSION
+ARG CURL_BUILD_SUFFIX
+ARG CURL_RELEASE_DATE
+
+# Compile at the final prefix so library, configuration, and module paths
+# match between stages. Source trees and toolchains stay in the build stage.
+RUN WORK_DIR=/build/work PREFIX=/opt/byo-curl BUILD_CACHE=0 JOBS="$BUILD_JOBS" \
+    bash /build/build-curl.sh
+
+FROM base AS runtime
+
+# Binutils and gzip support the installed smoke suite. MIT Kerberos can link
+# libkrb5support against Ubuntu's libkeyutils.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       binutils ca-certificates gzip libkeyutils1 libstdc++6 \
+    && rm -f /usr/bin/pebble \
+    && rm -rf /var/lib/pebble /var/lib/apt/lists/* \
+    && useradd --system --user-group --no-create-home --home-dir /tmp \
+       --shell /usr/sbin/nologin byo-curl
+
+COPY --from=build /opt/byo-curl/ /opt/byo-curl/
+COPY --chmod=0755 test-curl.sh /opt/byo-curl/bin/test-curl.sh
+
 ENV PATH="/opt/byo-curl/bin:${PATH}"
-ENV LD_LIBRARY_PATH="/opt/byo-curl/lib:/opt/byo-curl/lib64"
 ENV OPENSSL_MODULES="/opt/byo-curl/lib64/ossl-modules"
 ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
 ENV SSL_CERT_DIR="/etc/ssl/certs"
 
-# Run curl by default, while still allowing:
-#   docker run --rm -it --entrypoint /bin/bash byo-curl:latest
-ENTRYPOINT ["curl"]
+WORKDIR /tmp
+USER byo-curl:byo-curl
+
+# Keep direct Docker builds covered as well as builds through the wrapper.
+RUN --network=none /opt/byo-curl/bin/test-curl.sh
+
+ENTRYPOINT ["/opt/byo-curl/bin/curl"]
 CMD ["--version"]
