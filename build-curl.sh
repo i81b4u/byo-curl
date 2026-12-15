@@ -646,11 +646,8 @@ build_krb5() {
   )
   (
     cd "$bld"
-    # MIT krb5's default warning flags can turn harmless const-qualifier
-    # warnings into build failures with newer compilers. PKINIT is not needed
-    # for curl's GSS-API/SPNEGO support and this pinned krb5 tag does not
-    # compile that plugin against OpenSSL 4's opaque ASN.1 types.
-    WARN_CFLAGS='' WARN_CXXFLAGS='' "$src/configure" \
+    # PKINIT is not needed for curl's GSS-API/SPNEGO support.
+    "$src/configure" \
       --prefix="$PREFIX" \
       --disable-static \
       --disable-pkinit \
