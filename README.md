@@ -334,7 +334,7 @@ previously patched with `ASN1_STRING_data()`.
   subtree. When overriding either version, supply the matching
   `LIBUNISTRING_SHA256` or `LIBIDN2_SHA256`.
 
-- MIT Kerberos is built from the `krb5-1.22.4-final` Git tag. curl is configured
+- MIT Kerberos is built from the `krb5-1.22.5-final` Git tag. curl is configured
 with `--with-gssapi`, which enables GSS-API, Kerberos, and SPNEGO support.
 The smoke test verifies the build artifacts and runtime linkage for this support
 but leaves live realm authentication to the deployment environment.
