@@ -355,6 +355,6 @@ building librtmp would not make this curl support RTMP.
 A successful build should report features similar to:
 
 ```text
-curl 8.24.0-i81b4u ... OpenSSL/4.1.1 ... c-ares/1.34.9 ... nghttp2/1.71.0 ngtcp2/1.26.0 nghttp3/1.19.0 ...
+curl 8.24.0-i81b4u ... OpenSSL/4.1.1 ... c-ares/1.34.9 ... nghttp2/1.71.0 ngtcp2/1.27.0 nghttp3/1.20.0 ...
 Features: alt-svc AsynchDNS brotli ECH GSS-API HSTS HTTP2 HTTP3 HTTPS-proxy HTTPSRR IDN IPv6 Kerberos Largefile libz PSL SPNEGO SSL threadsafe UnixSockets zstd
 ```
